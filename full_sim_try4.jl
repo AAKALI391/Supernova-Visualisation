@@ -34,6 +34,7 @@ using LinearAlgebra  # Standard linear algebra support
 using Printf         # For formatted output
 using Plots          # For visualization
 using Dates          # Required for timestamps
+using CairoMakie
 
 # ==============================================================================
 # --Phase 1--
@@ -1322,6 +1323,10 @@ struct SimConfig
     R_max::Float64
     Z_max::Float64
     t_end::Float64
+
+    # Rendering Options
+    render_video::Bool
+    video_fps::Int
     plot_every_n_steps::Int 
     
     # Physics Toggles
@@ -1468,22 +1473,19 @@ end
 
 # 5. MAIN EXPERIMENT RUNNER
 function run_physics_experiment(config::SimConfig)
-    # A. Setup Output
+    # --- A. SETUP OUTPUT ---
     timestamp = Dates.format(now(), "yyyy-mm-dd_HH-MM")
     output_dir = joinpath("Simulation_Results", "$(config.name)_$timestamp")
     mkpath(output_dir)
     
     println("\n[ EXPERIMENT STARTED: $(config.name) ]")
-    println("Saving to: $output_dir")
     
-    # Initialize Rich CSV
     csv_path = joinpath(output_dir, "physics_log.csv")
     open(csv_path, "w") do io
-        # Header for Physicists
         println(io, "Step,Time,dt,Shock_Radius,Max_Mach,Core_Density,Total_Mass,Total_Kinetic_E,Total_Internal_E")
     end
 
-    # B. Setup Grid & State
+    # --- B. PHYSICS INIT ---
     grid = create_grid(config.Nr, config.Nz, config.R_max, config.Z_max)
     U = setup_experiment_state(grid, config)
     apply_boundary_conditions!(U, grid)
@@ -1491,63 +1493,93 @@ function run_physics_experiment(config::SimConfig)
     U_star = deepcopy(U)
     U_new  = deepcopy(U)
     
-    t = 0.0
-    step = 0
-    next_plot_step = 0
+    # --- C. MAKIE VISUALIZATION SETUP ---
+    # FIX: Initialize with (Nz, Nr) to match (X-axis, Y-axis)
+    obs_density = CairoMakie.Observable(zeros(grid.Nz, grid.Nr))
+    obs_title   = CairoMakie.Observable("Initializing...")
     
-    # C. Time Loop
-    while t < config.t_end
-        dt = compute_timestep(U, grid)
-        if t + dt > config.t_end; dt = config.t_end - t; end
+    fig = CairoMakie.Figure(size = (800, 400), backgroundcolor = :black)
+    
+    ax = CairoMakie.Axis(fig[1, 1], 
+        xlabel = "Z (Rotation Axis) [1000 km]", 
+        ylabel = "R (Radius) [1000 km]",
+        aspect = CairoMakie.DataAspect(), backgroundcolor = :black,
+        xgridcolor = :gray20, ygridcolor = :gray20,
+        title = obs_title, titlecolor = :white,
+        xticklabelcolor = :white, yticklabelcolor = :white,
+        xlabelcolor = :white, ylabelcolor = :white
+    )
+    
+    # Heatmap: X=Zs, Y=Rs
+    hm = CairoMakie.heatmap!(ax, 
+        grid.z_centers[grid.ng+1:end], # X Axis vector
+        grid.r_centers[grid.ng+1:end], # Y Axis vector
+        obs_density,                   # Matrix must be (Nz, Nr)
+        colormap = :magma, colorrange = (-5, 3) 
+    )
+    CairoMakie.Colorbar(fig[1, 2], hm, label = "log10(Density)", labelcolor=:white, ticklabelcolor=:white)
+
+    # --- D. THE LOOP ---
+    function run_time_loop(record_io = nothing)
+        t = 0.0
+        step = 0
+        next_plot_step = 0
         
-        # RK3 Update
-        # Stage 1
-        hydro_update!(U_star, U, grid, dt) # U(1) = U + dt*L(U)
-        
-        # Stage 2
-        hydro_update!(U_new, U_star, grid, dt) # U(temp) = U(1) + dt*L(U(1))
-        for i in eachindex(U)
-            U_new[i] = 0.75*U[i] + 0.25*U_new[i] # U(2) = 3/4 U + 1/4 U(temp)
-        end
-        
-        # Stage 3
-        # Note: We need one more scratchpad U_star_2 if we want to be pure,
-        # but we can reuse U_star safely here.
-        hydro_update!(U_star, U_new, grid, dt) # U(temp2) = U(2) + dt*L(U(2))
-        
-        # Final Combine
-        for i in eachindex(U)
-            U[i] = (1.0/3.0)*U[i] + (2.0/3.0)*U_star[i]
-        end
-        
-        t += dt
-        step += 1
-        
-        # D. Diagnostics & Output
-        if step >= next_plot_step
-            # 1. Compute Physics Variables
-            diag = calculate_rich_diagnostics(U, grid, t)
+        while t < config.t_end
+            dt = compute_timestep(U, grid)
+            if t + dt > config.t_end; dt = config.t_end - t; end
             
-            # 2. Console Log (Simplified)
-            @printf("\rStep %d | T=%.3f | Mach=%.1f | Shock=%.2f", step, t, diag.max_mach, diag.shock_r)
+            # RK3 Integration
+            hydro_update!(U_star, U, grid, dt)
+            hydro_update!(U_new, U_star, grid, dt)
+            for i in eachindex(U); U_new[i] = 0.75*U[i] + 0.25*U_new[i]; end
+            hydro_update!(U_star, U_new, grid, dt)
+            for i in eachindex(U); U[i] = (1.0/3.0)*U[i] + (2.0/3.0)*U_star[i]; end
             
-            # 3. CSV Log (Detailed)
-            open(csv_path, "a") do io
-                println(io, "$step,$t,$dt,$(diag.shock_r),$(diag.max_mach),$(diag.max_rho),$(diag.mass),$(diag.ke),$(diag.ie)")
+            t += dt
+            step += 1
+            
+            if step >= next_plot_step
+                diag = calculate_rich_diagnostics(U, grid, t)
+                
+                @printf("\rStep %d | T=%.3f | Mach=%.1f | Shock=%.2f", step, t, diag.max_mach, diag.shock_r)
+                
+                open(csv_path, "a") do io
+                    println(io, "$step,$t,$dt,$(diag.shock_r),$(diag.max_mach),$(diag.max_rho),$(diag.mass),$(diag.ke),$(diag.ie)")
+                end
+                
+                # UPDATE PLOT
+                # We iterate j (Z) then i (R) to create the transpose matrix (Nz, Nr)
+                # This aligns the data with the axes defined above.
+                dens_data = [log10(max(U[grid.ng+i, grid.ng+j][1], 1e-10)) 
+                             for j in 1:grid.Nz, i in 1:grid.Nr] # <--- Note: j then i
+                
+                obs_density[] = dens_data
+                obs_title[] = @sprintf("T=%.3fs | Max Mach=%.1f | Core ρ=%.1e", t, diag.max_mach, diag.max_rho)
+                
+                if config.render_video && record_io !== nothing
+                    CairoMakie.recordframe!(record_io)
+                elseif !config.render_video
+                    filename = joinpath(output_dir, "step_$(lpad(step, 5, '0')).png")
+                    CairoMakie.save(filename, fig)
+                end
+                
+                next_plot_step += config.plot_every_n_steps
             end
-            
-            # 4. Plot (With HUD)
-            plot_supernova_hud(U, grid, step, diag, output_dir)
-            
-            # 5. Safety
-            if isnan(diag.max_rho) || diag.max_rho < 0
-                println("\n!!! SIMULATION CRASHED: NaN Detected !!!")
-                break
-            end
-            
-            next_plot_step += config.plot_every_n_steps
         end
     end
+
+    if config.render_video
+        video_filename = joinpath(output_dir, "simulation_movie.mp4")
+        println("\n>> Recording Video to: $video_filename")
+        CairoMakie.record(fig, video_filename; framerate = config.video_fps) do io
+            run_time_loop(io)
+        end
+    else
+        println("\n>> Rendering Individual Frames")
+        run_time_loop(nothing)
+    end
+    
     println("\n[ EXPERIMENT COMPLETE ]")
 end
 
@@ -1555,79 +1587,49 @@ end
 # 6. RUN CONFIGURATION
 # ==============================================================================
 
-# TEST: High-Resolution Turbulent Supernova
-# - Records every 10th frame (Saves space)
-# - 5% Noise to trigger instability
-# - 0.35s duration
-config_hud_test = SimConfig(
-    "Supernova_HUD_Test", :supernova, 
-    80, 160, 2.0, 4.0, 0.35,  # Resolution & Domain
-    10,                       # Plot Every 10 Steps
-    true, true,               # Gravity & Neutrinos ON
-    0.05, 0.0                 # Noise ON, Rotation OFF
-)
-#$$V(t) \propto t^{2/5 - 1}
-#v2 = v1/((t2/t1)^-0.6)
-#v2 should be 6.97
+# --- 1. SEDOV VERIFICATION ---
+# Video: OFF (Too fast to need video)
 sedov_test = SimConfig(
-    "sedov_verify", :sedov, 
-    50, 50, 1.0, 1.0, 0.2, 
-    5,              # Plot every 5 steps
-    false, false,   # Physics OFF
-    0.0, 0.0        # No Noise
+     "sedov_verify", :sedov, 
+     50, 50, 1.0, 1.0, 0.2, 
+     false, 30, 5,   # <--- Video=False, FPS=30, PlotEvery=5
+     false, false, 
+     0.0, 0.0
 )
+# run_physics_experiment(sedov_test)
 
+
+# --- 2. BASIC TURBULENT SUPERNOVA ---
+# Video: OFF (Just save images)
 basic_test = SimConfig(
     "basic_turbulent", :supernova, 
     60, 120, 2.0, 4.0, 0.35,
-    30,             # Plot every 10 steps
-    true, true,     # Physics ON
-    0.05, 0.0       # 5% Noise
-)
-
-no_neutrinos = SimConfig(
-    "supernova_failed_no_nu", :supernova, 
-    50, 100, 2.0, 4.0, 0.40,
-    10,             # Plot every 10 steps
-    true, false,    # Gravity ON, Neutrinos OFF
-    0.01, 0.0       # Low noise
-)
-
-rapid_rotation = SimConfig(
-    "supernova_rotating", :supernova, 
-    60, 120, 2.0, 4.0, 0.35,
-    10,             # Plot every 10 steps
-    true, true, 
-    0.05, 1.5       # 5% Noise, 0.8 Rotation Speed
-)
-
-hd_supernova = SimConfig(
-    "supernova_HD", :supernova, 
-    100, 200, 2.0, 4.0, 0.35,
-    1,             # Plot every 10 steps
+    false, 30, 10,  # <--- Video=False
     true, true, 
     0.05, 0.0
 )
+# run_physics_experiment(basic_test)
 
-config_black_hole = SimConfig(
-    "Black_Hole_Formation", :supernova, 
-    50, 100, 2.0, 4.0, 0.8,  # 0.45s to see the full failure
-    10,                       # Plot every 10 steps
-    true, false,              # Gravity ON, Neutrinos OFF
-    0.0, 0.0                  # No Noise
-)
 
-conservation_test = SimConfig(
-    "conservation_test", :supernova, 
-    50, 100, 2.0, 4.0, 0.8,  # 0.45s to see the full failure
-    10,                       # Plot every 10 steps
-    false, false,              # Gravity ON, Neutrinos OFF
-    0.0, 0.0                  # No Noise
+# --- 3. RAPID ROTATION (The Pancake) ---
+# Video: OFF
+rapid_rotation = SimConfig(
+    "supernova_rotating", :supernova, 
+    60, 120, 2.0, 4.0, 0.35,
+    false, 30, 10,  # <--- Video=False
+    true, true, 
+    0.05, 0.8
 )
-    
-config_4k = SimConfig(
-    "Supernova_4K_Reference", :supernova, 
+# run_physics_experiment(rapid_rotation)
+
+
+# --- 4. THE 4K MOVIE RUN (The One You Want) ---
+# Video: ON!
+config_movie = SimConfig(
+    "Supernova_4K_Cinema", :supernova, 
     200, 400, 2.0, 4.0, 0.40,
-    10, true, true, 0.05, 0.0
+    true, 30, 5,    # <--- Video=TRUE, 30 FPS, PlotEvery=5
+    true, true, 
+    0.05, 0.0
 )
-run_physics_experiment(conservation_test)
+run_physics_experiment(config_movie)
