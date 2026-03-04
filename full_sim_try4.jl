@@ -49,12 +49,16 @@ const R_core_cgs  = 1.0e8     # Iron core radius - 1000 km [cm]
 # We normalize so G=1, M=1, R=1 to avoid floating point underflow/overflow.
 # ==============================================================================
 const UNIT_DENSITY = M_sun_cgs / (R_core_cgs^3)
+println("UNIT DENSITY = ",UNIT_DENSITY)
 const UNIT_VELOCITY = sqrt(G_cgs * M_sun_cgs / R_core_cgs)
+println("UNIT VELOCITY = ",UNIT_VELOCITY)
 const UNIT_TIME    = R_core_cgs / UNIT_VELOCITY
+println("UNIT TIME = ",UNIT_TIME)
 # Note: Energy Density units are Force/Area = Mass*Length/Time^2 / Length^2 = Mass/(Length*Time^2)
 # UNIT_DENSITY * UNIT_VELOCITY^2 = (Mass/Length^3) * (Length^2/Time^2) = Mass/(Length*Time^2)
 # So yes, UNIT_ENERGY is correct without the 0.5 factor.
 const UNIT_ENERGY  = UNIT_DENSITY * UNIT_VELOCITY^2 
+println("UNIT ENERGY = ",UNIT_ENERGY)
 
 # -- LOGGING UNITS --
 println("--- UNIT SYSTEM ---")
@@ -663,89 +667,128 @@ end
 
 # B. The Main Update Function
 function hydro_update!(U_new, U, grid, dt) 
+    # Initialize dU (change in state) to zero
     dU = zeros(typeof(U[1,1]), size(U)) 
     
-    # --- 0. CHECK CORE STATUS (Ignition Switch) ---
-    # Get density at the very center (z=0, r=min)
-    center_idx_r = grid.ng + 1
-    center_idx_z = grid.ng + grid.Nz ÷ 2
-    rho_center = U[center_idx_r, center_idx_z][1]
-    
-    # Logic: If core is dense (Neutron Star formed), turn on the Lightbulb.
-    # Otherwise, zero luminosity.
-    L_nu_current = (rho_center > 1500.0) ? 5000.0 : 0.0
-    
-    # Optional: Print when ignition happens (only once, technically difficult in a loop, so we skip the print)
+    Nr, Nz = grid.Nr, grid.Nz
+    ng = grid.ng
 
-    # --- 1. RADIAL FLUX LOOP ---
-    for j in (grid.ng+1):(grid.ng+grid.Nz)
-        for i in (grid.ng):(grid.ng+grid.Nr) 
-            U_L = reconstruct_interface(U[i-1, j], U[i, j], U[i+1, j])
-            U_R = reconstruct_interface(U[i+2, j], U[i+1, j], U[i, j])
-            F = flux_hllc(U_L, U_R, :r)
+    # --- 1. FLUX CALCULATION (Radial) ---
+    # Interfaces: i+1/2. We loop from left active interface to right active interface.
+    for j in (ng+1):(ng+Nz)
+        for i in (ng):(ng+Nr) 
+            # Reconstruct Left and Right states at the interface
+            # Note: reconstruct_cell_states returns (W_L_face, W_R_face) for a cell.
+            # Here we need U_L (Right face of cell i) and U_R (Left face of cell i+1)
             
+            _, U_L_face = reconstruct_cell_states(U[i-1, j], U[i, j], U[i+1, j])
+            U_R_face, _ = reconstruct_cell_states(U[i, j], U[i+1, j], U[i+2, j])
+            
+            F = flux_hllc(U_L_face, U_R_face, :r)
+            
+            # Geometric Area of the interface (Cylindrical shell surface)
+            # r_face is exactly at i + 0.5 (which is the boundary between i and i+1)
+            # But wait! Our grid: cell i center is at r_centers[i].
+            # Face i+1/2 is at r_centers[i] + 0.5*dr
             r_face = grid.r_centers[i] + 0.5 * grid.dr 
             Area = 2 * π * r_face * grid.dz
             
+            # Apply Fluxes to neighbor cells
+            # Flux F leaves i, enters i+1
             if r_face > 1e-10
-                if i >= (grid.ng+1) 
+                if i >= (ng+1) # Update Left Cell (i)
                     dU[i, j] -= F * (dt * Area / grid.volumes[i, j])
                 end
-                if (i+1) <= (grid.ng+grid.Nr)
+                if (i+1) <= (ng+Nr) # Update Right Cell (i+1)
                     dU[i+1, j] += F * (dt * Area / grid.volumes[i+1, j])
                 end
             end
         end
     end
 
-    # --- 2. VERTICAL FLUX LOOP ---
-    for i in (grid.ng+1):(grid.ng+grid.Nr)
-        for j in (grid.ng):(grid.ng+grid.Nz)
-            U_L = reconstruct_interface(U[i, j-1], U[i, j], U[i, j+1])
-            U_R = reconstruct_interface(U[i, j+2], U[i, j+1], U[i, j])
-            F = flux_hllc(U_L, U_R, :z)
+    # --- 2. FLUX CALCULATION (Vertical) ---
+    for i in (ng+1):(ng+Nr)
+        for j in (ng):(ng+Nz)
+            _, U_L_face = reconstruct_cell_states(U[i, j-1], U[i, j], U[i, j+1])
+            U_R_face, _ = reconstruct_cell_states(U[i, j], U[i, j+1], U[i, j+2])
             
+            F = flux_hllc(U_L_face, U_R_face, :z)
+            
+            # Area is the annulus area on top/bottom of the cell
             r = grid.r_centers[i]
-            Area = π * ((r + 0.5*grid.dr)^2 - (r - 0.5*grid.dr)^2)
+            r_outer = r + 0.5*grid.dr
+            r_inner = r - 0.5*grid.dr
+            # Prevent negative radius in ghost cells calculation
+            if r_inner < 0; r_inner = 0.0; end
             
-            if j >= (grid.ng+1)
+            Area = π * (r_outer^2 - r_inner^2)
+            
+            if j >= (ng+1)
                 dU[i, j] -= F * (dt * Area / grid.volumes[i, j])
             end
-            if (j+1) <= (grid.ng+grid.Nz)
+            if (j+1) <= (ng+Nz)
                 dU[i, j+1] += F * (dt * Area / grid.volumes[i, j+1])
             end
         end
     end
     
-    # --- 3. SOURCE TERMS ---
-    g_r, g_z = calculate_gravity(U, grid)
+    # --- 3. SOURCE TERMS (Gravity & Geometric & Neutrinos) ---
+    # Calculate Gravity Field once for the whole grid
+    g_r_field, g_z_field = calculate_gravity(U, grid)
+
+    # --- DYNAMIC ENGINE ---
+    # 1. Check if Core has formed (Ignition condition)
+    center_rho = U[ng+1, ng + Nz ÷ 2][1]
     
-    for j in (grid.ng+1):(grid.ng+grid.Nz)
-        for i in (grid.ng+1):(grid.ng+grid.Nr)
+    L_nu_current = 0.0
+    
+    if center_rho > 1000.0
+        # 2. Calculate Accretion Rate (M_dot) at r = 0.15 (approx 150km)
+        m_dot = calculate_accretion_rate(U, grid, 0.15)
+        
+        # 3. Convert to Luminosity
+        # Formula: L = Efficiency * (G * M * M_dot / R)
+        # In our code units, this simplifies to a scaling factor.
+        
+        efficiency = 0.05  # 5% of gravitational energy converts to neutrinos
+        scaling_factor = 250.0 # Tuning parameter to get L ~ 5000-10000
+        
+        L_accretion = efficiency * m_dot * scaling_factor
+        
+        # Base Luminosity (Residual heat from the core bounce)
+        L_base = 2000.0 
+        
+        L_nu_current = L_base + L_accretion
+    end
+    
+    for j in (ng+1):(ng+Nz)
+        for i in (ng+1):(ng+Nr)
             r = grid.r_centers[i]
+            z = grid.z_centers[j]
             if r < 1e-10; r = 1e-10; end 
             
             u_curr = U[i, j]
             W = get_primitive(u_curr)
-            ρ = W[1]
-            v_r = W[2]
-            v_z = W[3]
-            v_φ = W[4]
-            P = W[5]
+            ρ, v_r, v_z, v_φ, P = W
             
+            # A. Geometric Source (P/r)
             S_geom = (P + ρ * v_φ^2) / r
             
-            S_grav_r = ρ * g_r[i, j]
-            S_grav_z = ρ * g_z[i, j]
+            # B. Gravity Source (ρ * g)
+            g_r = g_r_field[i, j]
+            g_z = g_z_field[i, j]
+            S_grav_r = ρ * g_r
+            S_grav_z = ρ * g_z
             S_grav_E = (S_grav_r * v_r) + (S_grav_z * v_z)
             
-            # --- NEUTRINOS (Using dynamic L_nu) ---
+            # C. Neutrino Source (Spherical)
             kinetic = 0.5 * ρ * (v_r^2 + v_z^2 + v_φ^2)
             E_int = u_curr[5] - kinetic
+            r_sph = sqrt(r^2 + z^2)
             
-            # Pass L_nu_current to the function
-            dE_nu = calculate_neutrino_source(ρ, r, E_int, dt, L_nu_current)
+            dE_nu = calculate_neutrino_source(ρ, r_sph, E_int, dt, L_nu_current)
             
+            # Apply all sources
             current_dU = dU[i, j]
             
             dU[i, j] = StateVec(
@@ -758,16 +801,14 @@ function hydro_update!(U_new, U, grid, dt)
         end
     end
     
-    # --- 4. FINAL UPDATE ---
+    # --- 4. FINAL UPDATE & BCs ---
     for idx in eachindex(U)
         U_new[idx] = U[idx] + dU[idx]
     end
+    
     enforce_floors!(U_new, grid)   
     apply_boundary_conditions!(U_new, grid)
 end
-# ==============================================================================
-# --PHASE 3: SOLVER ENGINE (PART 3: TIME STEPPING & LOOP)--
-# ==============================================================================
 
 # 1. COMPUTE TIMESTEP (CFL CONDITION)
 function compute_timestep(U, grid)
@@ -975,152 +1016,7 @@ function calculate_neutrino_source(rho, r_sph, internal_E, dt, L_nu)
     return dQ
 end
 
-# ==============================================================================
-# --PHASE 3: MAIN UPDATE LOOP--
-# ==============================================================================
-function hydro_update!(U_new, U, grid, dt) 
-    # Initialize dU (change in state) to zero
-    dU = zeros(typeof(U[1,1]), size(U)) 
-    
-    Nr, Nz = grid.Nr, grid.Nz
-    ng = grid.ng
 
-    # --- 1. FLUX CALCULATION (Radial) ---
-    # Interfaces: i+1/2. We loop from left active interface to right active interface.
-    for j in (ng+1):(ng+Nz)
-        for i in (ng):(ng+Nr) 
-            # Reconstruct Left and Right states at the interface
-            # Note: reconstruct_cell_states returns (W_L_face, W_R_face) for a cell.
-            # Here we need U_L (Right face of cell i) and U_R (Left face of cell i+1)
-            
-            _, U_L_face = reconstruct_cell_states(U[i-1, j], U[i, j], U[i+1, j])
-            U_R_face, _ = reconstruct_cell_states(U[i, j], U[i+1, j], U[i+2, j])
-            
-            F = flux_hllc(U_L_face, U_R_face, :r)
-            
-            # Geometric Area of the interface (Cylindrical shell surface)
-            # r_face is exactly at i + 0.5 (which is the boundary between i and i+1)
-            # But wait! Our grid: cell i center is at r_centers[i].
-            # Face i+1/2 is at r_centers[i] + 0.5*dr
-            r_face = grid.r_centers[i] + 0.5 * grid.dr 
-            Area = 2 * π * r_face * grid.dz
-            
-            # Apply Fluxes to neighbor cells
-            # Flux F leaves i, enters i+1
-            if r_face > 1e-10
-                if i >= (ng+1) # Update Left Cell (i)
-                    dU[i, j] -= F * (dt * Area / grid.volumes[i, j])
-                end
-                if (i+1) <= (ng+Nr) # Update Right Cell (i+1)
-                    dU[i+1, j] += F * (dt * Area / grid.volumes[i+1, j])
-                end
-            end
-        end
-    end
-
-    # --- 2. FLUX CALCULATION (Vertical) ---
-    for i in (ng+1):(ng+Nr)
-        for j in (ng):(ng+Nz)
-            _, U_L_face = reconstruct_cell_states(U[i, j-1], U[i, j], U[i, j+1])
-            U_R_face, _ = reconstruct_cell_states(U[i, j], U[i, j+1], U[i, j+2])
-            
-            F = flux_hllc(U_L_face, U_R_face, :z)
-            
-            # Area is the annulus area on top/bottom of the cell
-            r = grid.r_centers[i]
-            r_outer = r + 0.5*grid.dr
-            r_inner = r - 0.5*grid.dr
-            # Prevent negative radius in ghost cells calculation
-            if r_inner < 0; r_inner = 0.0; end
-            
-            Area = π * (r_outer^2 - r_inner^2)
-            
-            if j >= (ng+1)
-                dU[i, j] -= F * (dt * Area / grid.volumes[i, j])
-            end
-            if (j+1) <= (ng+Nz)
-                dU[i, j+1] += F * (dt * Area / grid.volumes[i, j+1])
-            end
-        end
-    end
-    
-    # --- 3. SOURCE TERMS (Gravity & Geometric & Neutrinos) ---
-    # Calculate Gravity Field once for the whole grid
-    g_r_field, g_z_field = calculate_gravity(U, grid)
-
-    # --- DYNAMIC ENGINE ---
-    # 1. Check if Core has formed (Ignition condition)
-    center_rho = U[ng+1, ng + Nz ÷ 2][1]
-    
-    L_nu_current = 0.0
-    
-    if center_rho > 1000.0
-        # 2. Calculate Accretion Rate (M_dot) at r = 0.15 (approx 150km)
-        m_dot = calculate_accretion_rate(U, grid, 0.15)
-        
-        # 3. Convert to Luminosity
-        # Formula: L = Efficiency * (G * M * M_dot / R)
-        # In our code units, this simplifies to a scaling factor.
-        
-        efficiency = 0.05  # 5% of gravitational energy converts to neutrinos
-        scaling_factor = 250.0 # Tuning parameter to get L ~ 5000-10000
-        
-        L_accretion = efficiency * m_dot * scaling_factor
-        
-        # Base Luminosity (Residual heat from the core bounce)
-        L_base = 2000.0 
-        
-        L_nu_current = L_base + L_accretion
-    end
-    
-    for j in (ng+1):(ng+Nz)
-        for i in (ng+1):(ng+Nr)
-            r = grid.r_centers[i]
-            z = grid.z_centers[j]
-            if r < 1e-10; r = 1e-10; end 
-            
-            u_curr = U[i, j]
-            W = get_primitive(u_curr)
-            ρ, v_r, v_z, v_φ, P = W
-            
-            # A. Geometric Source (P/r)
-            S_geom = (P + ρ * v_φ^2) / r
-            
-            # B. Gravity Source (ρ * g)
-            g_r = g_r_field[i, j]
-            g_z = g_z_field[i, j]
-            S_grav_r = ρ * g_r
-            S_grav_z = ρ * g_z
-            S_grav_E = (S_grav_r * v_r) + (S_grav_z * v_z)
-            
-            # C. Neutrino Source (Spherical)
-            kinetic = 0.5 * ρ * (v_r^2 + v_z^2 + v_φ^2)
-            E_int = u_curr[5] - kinetic
-            r_sph = sqrt(r^2 + z^2)
-            
-            dE_nu = calculate_neutrino_source(ρ, r_sph, E_int, dt, L_nu_current)
-            
-            # Apply all sources
-            current_dU = dU[i, j]
-            
-            dU[i, j] = StateVec(
-                current_dU[1],                       
-                current_dU[2] + (S_geom + S_grav_r) * dt, 
-                current_dU[3] + S_grav_z * dt,       
-                current_dU[4],                       
-                current_dU[5] + S_grav_E * dt + dE_nu 
-            )
-        end
-    end
-    
-    # --- 4. FINAL UPDATE & BCs ---
-    for idx in eachindex(U)
-        U_new[idx] = U[idx] + dU[idx]
-    end
-    
-    enforce_floors!(U_new, grid)   
-    apply_boundary_conditions!(U_new, grid)
-end
 
 # ==============================================================================
 # --PHASE 5: DIAGNOSTICS & VISUALIZATION--
