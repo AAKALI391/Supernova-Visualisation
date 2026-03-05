@@ -1528,4 +1528,11 @@ config_movie = SimConfig(
     true, true, 
     0.05, 0.0
 )
+config_movie = SimConfig(
+    "Image_test", :supernova, 
+    200, 400, 2.0, 4.0, 0.40,
+    false, 30, 5,    # <--- Video=TRUE, 30 FPS, PlotEvery=5
+    true, true, 
+    0.05, 0.0
+)
 run_physics_experiment(config_movie)
